@@ -82,20 +82,98 @@ sensor:
 
 See [examples/rgbcct_subdevice.yaml](examples/rgbcct_subdevice.yaml) for a complete example.
 
-## Recovering `beacon_key` and `node_id`
+## How to Obtain `local_key`, `beacon_key`, `node_id`, and `initial_sequence`
 
-Because `beaconKey` is a plain 16-byte XOR mask applied after XXTEA encryption, you can recover it offline from **one captured ON frame** and **one captured OFF frame** plus your device's `localKey`:
+To configure a bulb, you need four values:
+
+| Parameter | Scope | Format | Description |
+| :--- | :--- | :--- | :--- |
+| `local_key` | Per bulb | 16 ASCII chars (or 32 hex) | Device encryption key (XXTEA) |
+| `beacon_key` | Per home / mesh | 32 hex chars (16 bytes) | XOR mask shared across your Tuya Beacon Mesh home |
+| `node_id` | Per bulb | 16-bit hex (e.g. `0x0004`) | Destination mesh address assigned to the bulb |
+| `initial_sequence` | Per hub | 16-bit hex (e.g. `0x0210`) | Starting counter slightly ahead of the phone app's last sequence |
+
+---
+
+### Step 1 — Get `local_key`
+
+Pick whichever method is easiest for your setup:
+
+1. **TinyTuya (`tinytuya wizard`) — recommended**
+   - Create a free project on the [Tuya IoT Developer Platform](https://iot.tuya.com/), link your Smart Life / Tuya Smart app account, and run:
+     ```bash
+     pip install tinytuya
+     python3 -m tinytuya wizard
+     ```
+   - Find your bulb in the generated `devices.json` and copy its **`key`** (`local_key`).
+2. **Home Assistant (`tuya_ble` / `localtuya`)**
+   - If the device was previously fetched via a Tuya integration, you can read its `local_key` from `/config/.storage/core.config_entries`.
+3. **QR Login via `tuya-beacon-linux`**
+   - Run `tuya-beacon login` from [oLucasAguilar/tuya-beacon-linux](https://github.com/oLucasAguilar/tuya-beacon-linux) and scan the QR code with the Smart Life / Tuya Smart app to retrieve the device's `localKey` without creating a developer account.
+
+---
+
+### Step 2 — Capture One ON and One OFF BLE Advertisement
+
+Because `beacon_key` is a plain 16-byte XOR mask applied after XXTEA encryption, you do **not** need cloud API access to obtain `beacon_key` or `node_id`. You only need **one ON frame** and **one OFF frame** broadcast by the Tuya / Smart Life phone app:
+
+- **Option A — Existing ESPHome `bluetooth_proxy` (Python + `aioesphomeapi`)**
+  ```python
+  import asyncio, aioesphomeapi
+
+  async def main():
+      c = aioesphomeapi.APIClient("192.168.0.100", 6053, None, noise_psk="YOUR_NOISE_PSK")
+      await c.connect(login=True)
+      def on_raw(resp):
+          for adv in resp.advertisements:
+              if len(adv.data) == 31 and adv.data[3] == 0x1B and adv.data[4] == 0x03 and adv.data[5] == 0x0B:
+                  dpcrc = adv.data[13]
+                  label = "ON" if dpcrc == 0x33 else ("OFF" if dpcrc == 0xD6 else f"DP(0x{dpcrc:02X})")
+                  print(f"{label:4s} seq=0x{adv.data[10]:02x}{adv.data[11]:02x} raw={adv.data.hex()}")
+      unsub = c.subscribe_bluetooth_le_raw_advertisements(on_raw)
+      await asyncio.sleep(30)
+      unsub()
+      await c.disconnect()
+
+  asyncio.run(main())
+  ```
+- **Option B — Linux PC (`btmon` / `hcidump`)**
+  - Run `sudo btmon` while toggling the bulb ON and OFF in the phone app, and look for 31-byte LE Advertising Reports containing `02 01 01 1B 03 0B ...` (or `02 01 06 1B 03 0B ...`).
+- **How to tell ON vs OFF in a raw 31-byte capture**:
+  - Byte `13` (0-indexed, right after `05`) is the plaintext DP CRC-8:
+    - **`0x33`** = **ON** (`01 11 01 ...`)
+    - **`0xD6`** = **OFF** (`01 11 00 ...`)
+  - Bytes `8..9` are the bulb's **`node_id`** (big-endian, e.g., `00 04` → `0x0004`).
+  - Bytes `10..11` are the **`seq`** counter (big-endian).
+
+---
+
+### Step 3 — Recover `beacon_key`, `node_id`, and `initial_sequence`
+
+Run the included recovery script with your `local_key` and the two captured 31-byte hex strings:
 
 ```bash
 python3 tools/recover_beacon_key.py \
   --local-key "YOUR_16_CHAR_LOCAL_KEY" \
-  --on-frame  "0201011b030b68d00004...31_BYTE_HEX..." \
-  --off-frame "0201011b030b68d00004...31_BYTE_HEX..."
+  --on-frame  "0201011b030b68d0000401a10533...31_BYTE_HEX..." \
+  --off-frame "0201011b030b68d0000401a505d6...31_BYTE_HEX..."
 ```
 
-The script verifies that both frames produce the exact same `beacon_key`, validates the frame CRC-8, and prints the bulb's `node_id` and suggested `initial_sequence`.
+Example output:
 
-> **Important (Anti-Replay Window):** Tuya P2 bulbs drop frames whose sequence number jumps too far ahead (roughly >900 past the last accepted sequence) or falls behind. Set `initial_sequence` slightly ahead (e.g., `+16`) of the last sequence observed from the Tuya mobile app.
+```text
+OK! Verified ON and OFF frames match.
+  node_id          : 0x0004
+  beacon_key       : 0123456789abcdef0123456789abcdef
+  last_phone_seq   : 0x01A5 (421)
+  suggested_init   : 0x01B5
+```
+
+Copy `beacon_key` and `local_key` into your `secrets.yaml`, and set `node_id` and `initial_sequence` in your ESPHome YAML.
+
+> **Important (Anti-Replay Window):** Tuya P2 bulbs silently drop frames whose sequence number jumps too far ahead (roughly `>900` past the last accepted sequence) or falls behind. Always set `initial_sequence` slightly ahead (e.g., `+16`) of `last_phone_seq`, and avoid jumping hundreds/thousands of steps at once.
+>
+> **Tip (Multiple Bulbs):** Every bulb in the same Tuya home shares the same `beacon_key`. For additional bulbs, you only need each bulb's `local_key` and `node_id` (bytes `8..9` of a captured frame addressed to that bulb).
 
 ## Credits & Protocol References
 
