@@ -23,7 +23,7 @@ Add the repository via `external_components`:
 
 ```yaml
 external_components:
-  - source: github://woooooooooooook/esphome-tuya-beacon-mesh@main
+  - source: github://wooooooooooook/esphome-tuya-beacon-mesh@main
     components: [tuya_beacon_mesh]
 
 esphome:

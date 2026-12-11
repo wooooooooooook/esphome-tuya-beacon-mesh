@@ -3,7 +3,7 @@ from esphome.components import esp32_ble_tracker
 import esphome.config_validation as cv
 from esphome.const import CONF_ID
 
-CODEOWNERS = ["@woooooooooooook"]
+CODEOWNERS = ["@wooooooooooook"]
 DEPENDENCIES = ["esp32_ble"]
 AUTO_LOAD = []
 MULTI_CONF = False
