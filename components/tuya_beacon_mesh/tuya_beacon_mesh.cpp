@@ -96,8 +96,12 @@ static inline void rgb_to_hsv(float r, float g, float b, uint16_t &h_out, uint8_
 
 #ifdef USE_ESP_IDF
 static esp_power_level_t dbm_to_esp_pwr(int8_t dbm) {
-#ifdef ESP_PWR_LVL_P20
+#if defined(CONFIG_IDF_TARGET_ESP32S3) || defined(CONFIG_IDF_TARGET_ESP32C3) || defined(CONFIG_IDF_TARGET_ESP32C6)
   if (dbm >= 20) return ESP_PWR_LVL_P20;
+  if (dbm >= 18) return ESP_PWR_LVL_P18;
+  if (dbm >= 15) return ESP_PWR_LVL_P15;
+  if (dbm >= 12) return ESP_PWR_LVL_P12;
+#elif defined(CONFIG_IDF_TARGET_ESP32H2) || defined(CONFIG_IDF_TARGET_ESP32H4)
   if (dbm >= 18) return ESP_PWR_LVL_P18;
   if (dbm >= 15) return ESP_PWR_LVL_P15;
   if (dbm >= 12) return ESP_PWR_LVL_P12;
@@ -487,8 +491,8 @@ void TuyaBeaconMeshHub::prime_tx_power_() {
     if (esp_bluedroid_get_status() == ESP_BLUEDROID_STATUS_ENABLED) {
       esp_err_t e1 = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_DEFAULT, pwr);
       esp_err_t e2 = esp_ble_tx_power_set(ESP_BLE_PWR_TYPE_ADV, pwr);
-      ESP_LOGI(TAG, "BLE TX power %d dBm: default=%s adv=%s", this->tx_power_dbm_, esp_err_to_name(e1),
-               esp_err_to_name(e2));
+      ESP_LOGI(TAG, "BLE TX power %d dBm (lvl=%d): default=%s adv=%s", this->tx_power_dbm_, static_cast<int>(pwr),
+               esp_err_to_name(e1), esp_err_to_name(e2));
       break;
     }
     vTaskDelay(pdMS_TO_TICKS(20));
