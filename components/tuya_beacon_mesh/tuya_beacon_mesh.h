@@ -1,5 +1,6 @@
 #pragma once
 
+#include <atomic>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -66,6 +67,11 @@ struct NodeSlot {
   bool has_pending_ping{false};
 };
 
+struct SeqStore {
+  uint16_t seq;
+  uint16_t init_seq;
+};
+
 class TuyaBeaconMeshHub : public Component {
  public:
   void setup() override;
@@ -88,7 +94,7 @@ class TuyaBeaconMeshHub : public Component {
   int register_node(uint16_t node_id, const std::string &local_key_str);
   void enqueue_light(int slot_idx, const LightTarget &target);
   void enqueue_ping(int slot_idx);
-  uint16_t get_sequence() const { return this->seq_; }
+  uint16_t get_sequence() const { return this->seq_.load(std::memory_order_relaxed); }
   bool is_ready() const { return this->ready_ && this->beacon_key_ready_; }
 
   static bool parse_key(const std::string &key_str, uint8_t out[16], bool allow_ascii);
@@ -118,7 +124,7 @@ class TuyaBeaconMeshHub : public Component {
   bool ready_{false};
   uint16_t source_address_{0x8001};
   uint16_t initial_seq_{0x0100};
-  uint16_t seq_{0x0100};
+  std::atomic<uint16_t> seq_{0x0100};
   int8_t tx_power_dbm_{20};
   uint16_t frame_hold_ms_{800};
   uint16_t debounce_ms_{150};

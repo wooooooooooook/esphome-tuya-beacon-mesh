@@ -2,6 +2,7 @@ import esphome.codegen as cg
 from esphome.components import esp32_ble_tracker
 import esphome.config_validation as cv
 from esphome.const import CONF_ID
+from esphome.core import CORE
 
 CODEOWNERS = ["@wooooooooooook"]
 DEPENDENCIES = ["esp32_ble"]
@@ -25,7 +26,20 @@ tuya_beacon_mesh_ns = cg.esphome_ns.namespace("tuya_beacon_mesh")
 TuyaBeaconMeshHub = tuya_beacon_mesh_ns.class_("TuyaBeaconMeshHub", cg.Component)
 
 
-def validate_hex_key_32(value):
+def _wrap_sensitive(validator):
+    return cv.sensitive(validator) if hasattr(cv, "sensitive") else validator
+
+
+def _require_esp_idf(config):
+    if getattr(CORE, "using_arduino", False):
+        raise cv.Invalid(
+            "tuya_beacon_mesh requires the ESP-IDF framework "
+            "(set 'esp32: framework: type: esp-idf')"
+        )
+    return config
+
+
+def _validate_hex_key_32(value):
     value = cv.string_strict(value).strip()
     if len(value) != 32:
         raise cv.Invalid("beacon_key must be a 32-character hex string (16 bytes)")
@@ -36,7 +50,7 @@ def validate_hex_key_32(value):
     return value
 
 
-def validate_local_key(value):
+def _validate_local_key(value):
     value = cv.string_strict(value)
     if len(value) == 16:
         return value
@@ -49,20 +63,28 @@ def validate_local_key(value):
     raise cv.Invalid("local_key must be 16 ASCII characters or 32 hex characters")
 
 
-CONFIG_SCHEMA = cv.Schema(
-    {
-        cv.GenerateID(): cv.declare_id(TuyaBeaconMeshHub),
-        cv.Required(CONF_BEACON_KEY): validate_hex_key_32,
-        cv.Optional(CONF_BLE_TRACKER_ID): cv.use_id(esp32_ble_tracker.ESP32BLETracker),
-        cv.Optional(CONF_SOURCE_ADDRESS, default=0x8001): cv.hex_uint16_t,
-        cv.Optional(CONF_INITIAL_SEQUENCE, default=0x0100): cv.hex_uint16_t,
-        cv.Optional(CONF_TX_POWER, default=20): cv.int_range(min=-12, max=20),
-        cv.Optional(CONF_FRAME_HOLD_MS, default=800): cv.int_range(min=200, max=5000),
-        cv.Optional(CONF_DEBOUNCE_MS, default=150): cv.int_range(min=0, max=2000),
-        cv.Optional(CONF_ADV_INTERVAL_MS, default=25): cv.int_range(min=20, max=200),
-        cv.Optional(CONF_FLAGS_BYTE, default=0x01): cv.hex_uint8_t,
-    }
-).extend(cv.COMPONENT_SCHEMA)
+validate_hex_key_32 = _wrap_sensitive(_validate_hex_key_32)
+validate_local_key = _wrap_sensitive(_validate_local_key)
+
+
+CONFIG_SCHEMA = cv.All(
+    cv.Schema(
+        {
+            cv.GenerateID(): cv.declare_id(TuyaBeaconMeshHub),
+            cv.Required(CONF_BEACON_KEY): validate_hex_key_32,
+            cv.Optional(CONF_BLE_TRACKER_ID): cv.use_id(esp32_ble_tracker.ESP32BLETracker),
+            cv.Optional(CONF_SOURCE_ADDRESS, default=0x8001): cv.hex_uint16_t,
+            cv.Optional(CONF_INITIAL_SEQUENCE, default=0x0100): cv.hex_uint16_t,
+            cv.Optional(CONF_TX_POWER, default=20): cv.int_range(min=-12, max=20),
+            cv.Optional(CONF_FRAME_HOLD_MS, default=800): cv.int_range(min=200, max=5000),
+            cv.Optional(CONF_DEBOUNCE_MS, default=150): cv.int_range(min=0, max=2000),
+            cv.Optional(CONF_ADV_INTERVAL_MS, default=25): cv.int_range(min=20, max=200),
+            cv.Optional(CONF_FLAGS_BYTE, default=0x01): cv.hex_uint8_t,
+        }
+    ).extend(cv.COMPONENT_SCHEMA),
+    cv.only_on_esp32,
+    _require_esp_idf,
+)
 
 
 async def to_code(config):

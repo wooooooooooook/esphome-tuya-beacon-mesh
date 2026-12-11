@@ -182,13 +182,13 @@ int TuyaBeaconMeshHub::register_node(uint16_t node_id, const std::string &local_
 }
 
 void TuyaBeaconMeshHub::setup() {
-  uint32_t pref_hash = fnv1_hash("tuya_beacon_mesh_seq_v1") ^ static_cast<uint32_t>(this->source_address_);
-  this->seq_pref_ = global_preferences->make_preference<uint16_t>(pref_hash);
-  uint16_t saved = 0;
-  if (this->seq_pref_.load(&saved) && saved >= this->initial_seq_) {
-    this->seq_ = saved;
+  uint32_t pref_hash = fnv1_hash("tuya_beacon_mesh_seq_v2") ^ static_cast<uint32_t>(this->source_address_);
+  this->seq_pref_ = global_preferences->make_preference<SeqStore>(pref_hash);
+  SeqStore saved{};
+  if (this->seq_pref_.load(&saved) && saved.init_seq == this->initial_seq_) {
+    this->seq_.store(saved.seq, std::memory_order_relaxed);
   } else {
-    this->seq_ = this->initial_seq_;
+    this->seq_.store(this->initial_seq_, std::memory_order_relaxed);
     this->save_seq_();
   }
 
@@ -199,16 +199,20 @@ void TuyaBeaconMeshHub::setup() {
 }
 
 void TuyaBeaconMeshHub::dump_config() {
+  uint16_t cur_seq = this->get_sequence();
   ESP_LOGCONFIG(TAG, "Tuya Beacon Mesh P2 Hub:");
   ESP_LOGCONFIG(TAG, "  Source Address: 0x%04X", this->source_address_);
-  ESP_LOGCONFIG(TAG, "  Sequence: 0x%04X (%u)", this->seq_, this->seq_);
+  ESP_LOGCONFIG(TAG, "  Sequence: 0x%04X (%u)", cur_seq, cur_seq);
   ESP_LOGCONFIG(TAG, "  TX Power: %d dBm", this->tx_power_dbm_);
   ESP_LOGCONFIG(TAG, "  Frame Hold: %u ms, Debounce: %u ms, Adv Interval: %u ms",
                 this->frame_hold_ms_, this->debounce_ms_, this->adv_interval_ms_);
   ESP_LOGCONFIG(TAG, "  Registered Nodes: %u", static_cast<unsigned>(this->slots_.size()));
 }
 
-void TuyaBeaconMeshHub::save_seq_() { this->seq_pref_.save(&this->seq_); }
+void TuyaBeaconMeshHub::save_seq_() {
+  SeqStore st{this->get_sequence(), this->initial_seq_};
+  this->seq_pref_.save(&st);
+}
 
 void TuyaBeaconMeshHub::build_p2_adv_(uint8_t out[31], uint16_t dst, const uint8_t local_key[16], uint16_t seq,
                                       uint8_t hdr, uint8_t sub_cmd, const uint8_t *payload, size_t payload_len) {
@@ -293,9 +297,7 @@ bool TuyaBeaconMeshHub::has_any_pending_() {
 void TuyaBeaconMeshHub::tx_frame_now_(uint16_t dst, const uint8_t local_key[16], uint8_t hdr, uint8_t sub_cmd,
                                       const uint8_t *payload, uint8_t payload_len, bool allow_preempt) {
 #ifdef USE_ESP_IDF
-  uint16_t seq = this->seq_;
-  this->seq_ = static_cast<uint16_t>(seq + 1);
-  this->save_seq_();
+  uint16_t seq = this->seq_.fetch_add(1, std::memory_order_relaxed);
 
   uint8_t adv[31];
   this->build_p2_adv_(adv, dst, local_key, seq, hdr, sub_cmd, payload, payload_len);
@@ -479,6 +481,7 @@ void TuyaBeaconMeshHub::worker_loop_() {
     vTaskDelay(pdMS_TO_TICKS(STACK_SETTLE_MS));
     esp_ble_gap_config_local_privacy(false);
     vTaskDelay(pdMS_TO_TICKS(40));
+    this->save_seq_();
     this->resume_scan_();
   }
 #endif

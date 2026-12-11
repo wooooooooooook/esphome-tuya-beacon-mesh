@@ -175,6 +175,19 @@ Copy `beacon_key` and `local_key` into your `secrets.yaml`, and set `node_id` an
 >
 > **Tip (Multiple Bulbs):** Every bulb in the same Tuya home shares the same `beacon_key`. For additional bulbs, you only need each bulb's `local_key` and `node_id` (bytes `8..9` of a captured frame addressed to that bulb).
 
+## Troubleshooting & Known Limitations
+
+### Bulb does not respond at all
+1. **Check `initial_sequence` (Anti-Replay Window):** Tuya P2 bulbs silently drop frames whose sequence number is behind the last accepted counter **or jumps too far ahead** (roughly `>900`). Sniff one frame from the Tuya phone app and set `initial_sequence` to `last_phone_seq + 16`.
+2. **Increase `tx_power` / move ESP32 closer:** Many budget Tuya Beacon bulbs have heavily attenuated internal antennas inside aluminum heatsinks. On ESP32-S3 / C3 / C6, keep `tx_power: 20` (+20 dBm). On classic ESP32 (max +9 dBm), place the ESP32 within a few meters of the bulb.
+3. **Check `flags_byte`:** Default is `0x01` (matching Android Smart Life captures). Some firmware revisions require `0x06` (`flags_byte: 0x06`).
+4. **Verify ESP-IDF framework:** This component uses ESP-IDF Bluedroid APIs (`esp_ble_gap_config_local_privacy`, `esp_ble_gap_config_adv_data_raw`) and requires `framework: type: esp-idf`.
+
+### Known Limitations
+- **One-way control (no state feedback):** Commands are broadcast over BLE advertisements without GATT connections. If the bulb is toggled via the wall switch or Tuya phone app, Home Assistant will not automatically reflect that external state change.
+- **Brief scan pause during transmission:** When sharing an ESP32 with `bluetooth_proxy`, BLE scanning is paused for ~1 second per command burst and automatically resumed immediately afterward.
+- **DP map variations:** Tested on Tuya RGBCCT 8002 (`DP 1` power, `DP 2` mode, `DP 3` brightness 10–1000, `DP 4` color temp 0–1000, `DP 11` HSV color). Other P2 models may use different DP IDs.
+
 ## Credits & Protocol References
 
 - [oLucasAguilar/tuya-beacon-linux](https://github.com/oLucasAguilar/tuya-beacon-linux)

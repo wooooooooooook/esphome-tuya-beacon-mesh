@@ -1,0 +1,102 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Test recover_beacon_key.py with synthetic P2 vectors
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, "tools")
+          from recover_beacon_key import crc8_smbus, xxtea_encrypt
+
+          lk = b"0123456789abcdef"
+          bk = bytes.fromhex("00112233445566778899aabbccddeeff")
+          def make_adv(seq, payload):
+              plain = payload.ljust(16, b"\0")
+              cipher = xxtea_encrypt(plain, lk)
+              hdr = 0x0B
+              middle = bytes.fromhex("68d00004") + seq.to_bytes(2, "big") + bytes([0x05, crc8_smbus(plain)])
+              chk = crc8_smbus(bytes([hdr & 0xFC]) + middle + cipher)
+              masked = bytes(c ^ m for c, m in zip(cipher, bk))
+              return (b"\x02\x01\x01\x1b\x03" + bytes([hdr]) + middle + masked + bytes([chk])).hex()
+
+          on_hex = make_adv(0x01A1, b"\x01\x11\x01")
+          off_hex = make_adv(0x01A5, b"\x01\x11\x00")
+          res = subprocess.run(
+              [sys.executable, "tools/recover_beacon_key.py",
+               "--local-key", lk.decode(), "--on-frame", on_hex, "--off-frame", off_hex],
+              check=True, capture_output=True, text=True,
+          )
+          print(res.stdout)
+          assert "0x0004" in res.stdout
+          assert bk.hex() in res.stdout
+          assert "0x01B5" in res.stdout
+          PY
+
+      - name: Install ESPHome & validate config
+        run: |
+          pip install --no-cache-dir esphome
+          cat <<'EOF' > /tmp/ci_test.yaml
+          external_components:
+            - source:
+                type: local
+                path: ./components
+              components: [tuya_beacon_mesh]
+          esphome:
+            name: ci-tuya-beacon-test
+            devices:
+              - id: bulb1
+                name: "Test Bulb"
+          esp32:
+            variant: ESP32S3
+            framework:
+              type: esp-idf
+          logger:
+          api:
+          wifi:
+            ssid: "test-ssid"
+            password: "test-password"
+          bluetooth_proxy:
+          esp32_ble_tracker:
+            id: ble_tracker
+          tuya_beacon_mesh:
+            id: tuya_mesh
+            beacon_key: "00112233445566778899aabbccddeeff"
+            ble_tracker_id: ble_tracker
+            source_address: 0x8001
+            initial_sequence: 0x0210
+            tx_power: 20
+          light:
+            - platform: tuya_beacon_mesh
+              tuya_beacon_mesh_id: tuya_mesh
+              name: "Light"
+              device_id: bulb1
+              node_id: 0x0004
+              local_key: "0123456789abcdef"
+          button:
+            - platform: tuya_beacon_mesh
+              tuya_beacon_mesh_id: tuya_mesh
+              name: "Ping Bulb"
+              device_id: bulb1
+              node_id: 0x0004
+              local_key: "0123456789abcdef"
+          sensor:
+            - platform: tuya_beacon_mesh
+              tuya_beacon_mesh_id: tuya_mesh
+              name: "Next Seq"
+              device_id: bulb1
+          EOF
+          esphome config /tmp/ci_test.yaml > /dev/null
