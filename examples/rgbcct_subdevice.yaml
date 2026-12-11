@@ -1,0 +1,70 @@
+external_components:
+  - source: github://woooooooooooook/esphome-tuya-beacon-mesh@main
+    components: [tuya_beacon_mesh]
+
+esphome:
+  name: tuya-beacon-bridge
+  friendly_name: Tuya Beacon Bridge
+  devices:
+    - id: tuya_rgbcct_8002
+      name: "Tuya RGBCCT 8002"
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+bluetooth_proxy:
+esp32_ble_tracker:
+  id: ble_tracker
+
+tuya_beacon_mesh:
+  id: tuya_mesh
+  beacon_key: !secret tuya_beacon_key
+  ble_tracker_id: ble_tracker
+  source_address: 0x8001
+  initial_sequence: 0x0210
+  tx_power: 20
+  frame_hold_ms: 800
+  debounce_ms: 150
+
+light:
+  - platform: tuya_beacon_mesh
+    tuya_beacon_mesh_id: tuya_mesh
+    name: "Light"
+    device_id: tuya_rgbcct_8002
+    node_id: 0x0004
+    local_key: !secret tuya_rgbcct_local_key
+    cold_white_color_temperature: 6500 K
+    warm_white_color_temperature: 2700 K
+    default_transition_length: 0s
+    restore_mode: RESTORE_DEFAULT_OFF
+
+button:
+  - platform: tuya_beacon_mesh
+    tuya_beacon_mesh_id: tuya_mesh
+    name: "Ping Bulb"
+    device_id: tuya_rgbcct_8002
+    node_id: 0x0004
+    local_key: !secret tuya_rgbcct_local_key
+    entity_category: diagnostic
+
+sensor:
+  - platform: tuya_beacon_mesh
+    tuya_beacon_mesh_id: tuya_mesh
+    name: "Next Seq"
+    device_id: tuya_rgbcct_8002
+    entity_category: diagnostic
