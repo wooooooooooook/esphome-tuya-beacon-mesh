@@ -1,5 +1,7 @@
 # ESPHome Tuya Beacon Mesh (P2) Component
 
+> 🌐 **Language:** English | [한국어](README.ko.md)
+
 An ESPHome external component for locally controlling Bluetooth-only **Tuya Beacon Mesh P2** lights (e.g., RGBCCT 8002 bulbs) directly from an ESP32 — **no Tuya cloud, no phone, and no Tuya Bluetooth gateway required**.
 
 ## Features
