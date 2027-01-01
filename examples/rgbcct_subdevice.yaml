@@ -8,6 +8,7 @@ esphome:
   devices:
     - id: tuya_rgbcct_8002
       name: "Tuya RGBCCT 8002"
+      relation: via
 
 esp32:
   board: esp32-s3-devkitc-1
@@ -48,6 +49,11 @@ light:
     device_id: tuya_rgbcct_8002
     node_id: 0x0004
     local_key: !secret tuya_rgbcct_local_key
+    # Optional per-light options (defaults shown):
+    # power_dp: 1               # e.g. 108 on some P2 recessed lights
+    # color_format: 4byte       # or 6byte_hsv (hue/sat/val 2 bytes each, S/V 0..1000)
+    # white_as_color: false     # true = send white as saturation 0 colour command
+    # request_ack: false        # true = send sub-command 06 (ack) instead of 05
     cold_white_color_temperature: 6500 K
     warm_white_color_temperature: 2700 K
     default_transition_length: 0s

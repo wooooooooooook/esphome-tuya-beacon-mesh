@@ -4,8 +4,10 @@
 #include <cmath>
 #include <cstring>
 
+#include "esphome/core/hal.h"
 #include "esphome/core/helpers.h"
 #include "esphome/core/log.h"
+#include "tuya_beacon_light.h"
 
 #ifdef USE_ESP_IDF
 #include <esp_bt.h>
@@ -30,6 +32,10 @@ static inline uint8_t hex_nibble(char c) {
   if (c >= 'a' && c <= 'f') return static_cast<uint8_t>(c - 'a' + 10);
   if (c >= 'A' && c <= 'F') return static_cast<uint8_t>(c - 'A' + 10);
   return 0;
+}
+
+static inline uint16_t read_be16(const uint8_t *p) {
+  return static_cast<uint16_t>((static_cast<uint16_t>(p[0]) << 8) | static_cast<uint16_t>(p[1]));
 }
 
 static inline uint32_t read_be32(const uint8_t *p) {
@@ -72,6 +78,18 @@ static inline size_t append_dp_colour(uint8_t *buf, size_t off, uint16_t hue, ui
   buf[off++] = static_cast<uint8_t>(hue & 0xFF);
   buf[off++] = sat;
   buf[off++] = val;
+  return off;
+}
+
+static inline size_t append_dp_colour6(uint8_t *buf, size_t off, uint16_t hue, uint16_t sat, uint16_t val) {
+  buf[off++] = DP_COLOUR;
+  buf[off++] = static_cast<uint8_t>((DP_TYPE_RAW << 4) | 6);
+  buf[off++] = static_cast<uint8_t>((hue >> 8) & 0xFF);
+  buf[off++] = static_cast<uint8_t>(hue & 0xFF);
+  buf[off++] = static_cast<uint8_t>((sat >> 8) & 0xFF);
+  buf[off++] = static_cast<uint8_t>(sat & 0xFF);
+  buf[off++] = static_cast<uint8_t>((val >> 8) & 0xFF);
+  buf[off++] = static_cast<uint8_t>(val & 0xFF);
   return off;
 }
 
@@ -163,6 +181,29 @@ void TuyaBeaconMeshHub::xxtea_encrypt(const uint8_t plain[16], const uint8_t key
   for (int i = 0; i < 4; i++) write_be32(cipher + 4 * i, v[i]);
 }
 
+void TuyaBeaconMeshHub::xxtea_decrypt(const uint8_t cipher[16], const uint8_t key[16], uint8_t plain[16]) {
+  uint32_t v[4], k[4];
+  for (int i = 0; i < 4; i++) {
+    v[i] = read_be32(cipher + 4 * i);
+    k[i] = read_be32(key + 4 * i);
+  }
+  constexpr uint32_t DELTA = 0x9E3779B9u;
+  constexpr int ROUNDS = 6 + 52 / 4;
+  uint32_t sum = static_cast<uint32_t>(ROUNDS) * DELTA;
+  uint32_t y = v[0];
+  for (int round = 0; round < ROUNDS; round++) {
+    uint32_t e = (sum >> 2) & 3u;
+    for (int p = 3; p >= 0; p--) {
+      uint32_t z = v[(p + 3) & 3];
+      uint32_t mx = (((z >> 5) ^ (y << 2)) + ((y >> 3) ^ (z << 4))) ^ ((sum ^ y) + (k[(p & 3) ^ e] ^ z));
+      v[p] -= mx;
+      y = v[p];
+    }
+    sum -= DELTA;
+  }
+  for (int i = 0; i < 4; i++) write_be32(plain + 4 * i, v[i]);
+}
+
 void TuyaBeaconMeshHub::set_beacon_key(const std::string &hex_key) {
   this->beacon_key_ready_ = parse_key(hex_key, this->beacon_key_, false);
 }
@@ -181,6 +222,17 @@ int TuyaBeaconMeshHub::register_node(uint16_t node_id, const std::string &local_
   return static_cast<int>(this->slots_.size() - 1);
 }
 
+void TuyaBeaconMeshHub::configure_light(int slot_idx, uint8_t power_dp, const std::string &color_format, bool white_as_color,
+                                        bool request_ack, TuyaBeaconLight *light) {
+  if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= this->slots_.size()) return;
+  auto &slot = this->slots_[slot_idx];
+  slot.power_dp = power_dp;
+  slot.color_format = (color_format == "6byte_hsv") ? ColorFormat::HSV_6BYTE : ColorFormat::RAW_4BYTE;
+  slot.white_as_color = white_as_color;
+  slot.request_ack = request_ack;
+  slot.light = light;
+}
+
 void TuyaBeaconMeshHub::setup() {
   uint32_t pref_hash = fnv1_hash("tuya_beacon_mesh_seq_v2") ^ static_cast<uint32_t>(this->source_address_);
   this->seq_pref_ = global_preferences->make_preference<SeqStore>(pref_hash);
@@ -191,6 +243,12 @@ void TuyaBeaconMeshHub::setup() {
     this->seq_.store(this->initial_seq_, std::memory_order_relaxed);
     this->save_seq_();
   }
+
+#ifdef USE_TUYA_BEACON_BLE_TRACKER
+  if (this->ble_tracker_ != nullptr) {
+    this->ble_tracker_->register_listener(this);
+  }
+#endif
 
 #ifdef USE_ESP_IDF
   xTaskCreate(prime_task_trampoline_, "tuya_txpwr", 3072, this, 2, nullptr);
@@ -344,11 +402,15 @@ void TuyaBeaconMeshHub::tx_frame_now_(uint16_t dst, const uint8_t local_key[16],
 
 void TuyaBeaconMeshHub::transmit_light_diff_(NodeSlot &slot, const LightTarget &t) {
   auto &last = slot.last_state;
+  const uint8_t power_dp = slot.power_dp;
+  const uint8_t sub_cmd = slot.request_ack ? SUB_CMD_SET_DPS_ACK : SUB_CMD_SET_DPS;
+  const bool fmt6 = slot.color_format == ColorFormat::HSV_6BYTE;
+
   if (!t.on) {
     if (!last.valid || last.on) {
       uint8_t pl[16];
-      uint8_t len = static_cast<uint8_t>(append_dp_bool(pl, 0, DP_POWER, false));
-      this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, SUB_CMD_SET_DPS, pl, len, true);
+      uint8_t len = static_cast<uint8_t>(append_dp_bool(pl, 0, power_dp, false));
+      this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, sub_cmd, pl, len, true);
     }
     last.valid = true;
     last.on = false;
@@ -365,35 +427,78 @@ void TuyaBeaconMeshHub::transmit_light_diff_(NodeSlot &slot, const LightTarget &
     uint8_t s, v_rgb;
     rgb_to_hsv(t.r, t.g, t.b, h, s, v_rgb);
     uint8_t v = static_cast<uint8_t>(std::clamp<long>(lroundf(t.brightness * 100.0f), 1, 100));
-    bool hsv_changed = mode_changed || last.hue != h || last.sat != s || last.val != v;
-    if (turned_on || hsv_changed) {
+    uint16_t sat_norm = static_cast<uint16_t>(s) * 10;
+    if (fmt6) {
+      uint16_t val6 = static_cast<uint16_t>(std::clamp<long>(lroundf(t.brightness * 1000.0f), 1, 1000));
+      bool hsv_changed = mode_changed || last.hue != h || last.sat != sat_norm || last.val != val6;
+      if (turned_on || hsv_changed) {
+        uint8_t pl[16];
+        size_t off = 0;
+        off = append_dp_bool(pl, off, power_dp, true);
+        off = append_dp_colour6(pl, off, h, sat_norm, val6);
+        this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, sub_cmd, pl, static_cast<uint8_t>(off), true);
+      }
+      last.hue = h;
+      last.sat = sat_norm;
+      last.val = val6;
+    } else {
+      uint16_t val_norm = static_cast<uint16_t>(v) * 10;
+      bool hsv_changed = mode_changed || last.hue != h || last.sat != sat_norm || last.val != val_norm;
+      if (turned_on || hsv_changed) {
+        uint8_t pl[16];
+        size_t off = 0;
+        off = append_dp_bool(pl, off, power_dp, true);
+        off = append_dp_enum(pl, off, DP_MODE, 1);
+        off = append_dp_colour(pl, off, h, s, v);
+        this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, sub_cmd, pl, static_cast<uint8_t>(off), true);
+      }
+      last.hue = h;
+      last.sat = sat_norm;
+      last.val = val_norm;
+    }
+  } else if (slot.white_as_color) {
+    // White is sent as a colour command with saturation 0.
+    uint16_t val_norm;
+    if (fmt6) {
+      val_norm = static_cast<uint16_t>(std::clamp<long>(lroundf(t.brightness * 1000.0f), 1, 1000));
+    } else {
+      uint8_t v = static_cast<uint8_t>(std::clamp<long>(lroundf(t.brightness * 100.0f), 1, 100));
+      val_norm = static_cast<uint16_t>(v) * 10;
+    }
+    bool white_changed = !last.valid || last.color_mode || last.sat != 0 || last.val != val_norm;
+    if (turned_on || white_changed) {
       uint8_t pl[16];
       size_t off = 0;
-      off = append_dp_bool(pl, off, DP_POWER, true);
-      off = append_dp_enum(pl, off, DP_MODE, 1);
-      off = append_dp_colour(pl, off, h, s, v);
-      this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, SUB_CMD_SET_DPS, pl, static_cast<uint8_t>(off), true);
+      off = append_dp_bool(pl, off, power_dp, true);
+      if (fmt6) {
+        off = append_dp_colour6(pl, off, 0, 0, val_norm);
+      } else {
+        off = append_dp_colour(pl, off, 0, 0, static_cast<uint8_t>(val_norm / 10));
+      }
+      this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, sub_cmd, pl, static_cast<uint8_t>(off), true);
     }
-    last.hue = h;
-    last.sat = s;
-    last.val = v;
+    last.hue = 0;
+    last.sat = 0;
+    last.val = val_norm;
+    last.bright = bright_tuya;
+    last.temp = temp_tuya;
   } else {
     bool bright_changed = !last.valid || (std::abs(static_cast<int>(bright_tuya) - static_cast<int>(last.bright)) >= 2);
     bool temp_changed = !last.valid || (std::abs(static_cast<int>(temp_tuya) - static_cast<int>(last.temp)) >= 2);
 
     if (turned_on && !mode_changed && !bright_changed && !temp_changed) {
       uint8_t pl[16];
-      uint8_t len = static_cast<uint8_t>(append_dp_bool(pl, 0, DP_POWER, true));
-      this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, SUB_CMD_SET_DPS, pl, len, true);
+      uint8_t len = static_cast<uint8_t>(append_dp_bool(pl, 0, power_dp, true));
+      this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, sub_cmd, pl, len, true);
     } else {
       bool sent_bright = false;
       if (bright_changed || mode_changed || (turned_on && !temp_changed)) {
         uint8_t pl[16];
         size_t off = 0;
-        off = append_dp_bool(pl, off, DP_POWER, true);
+        off = append_dp_bool(pl, off, power_dp, true);
         off = append_dp_enum(pl, off, DP_MODE, 0);
         off = append_dp_u32(pl, off, DP_BRIGHT, bright_tuya);
-        this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, SUB_CMD_SET_DPS, pl, static_cast<uint8_t>(off),
+        this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, sub_cmd, pl, static_cast<uint8_t>(off),
                             !temp_changed);
         sent_bright = true;
       }
@@ -404,11 +509,11 @@ void TuyaBeaconMeshHub::transmit_light_diff_(NodeSlot &slot, const LightTarget &
         uint8_t pl[16];
         size_t off = 0;
         if (!sent_bright) {
-          off = append_dp_bool(pl, off, DP_POWER, true);
+          off = append_dp_bool(pl, off, power_dp, true);
           off = append_dp_enum(pl, off, DP_MODE, 0);
         }
         off = append_dp_u32(pl, off, DP_TEMP, temp_tuya);
-        this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, SUB_CMD_SET_DPS, pl, static_cast<uint8_t>(off),
+        this->tx_frame_now_(slot.node_id, slot.local_key, HDR_CTRL, sub_cmd, pl, static_cast<uint8_t>(off),
                             true);
       }
     }
@@ -539,6 +644,191 @@ void TuyaBeaconMeshHub::enqueue_ping(int slot_idx) {
   this->last_update_tick_ = xTaskGetTickCount();
   portEXIT_CRITICAL(&this->state_mux_);
   if (this->worker_task_ != nullptr) xTaskNotifyGive(this->worker_task_);
+#endif
+}
+
+#ifdef USE_TUYA_BEACON_BLE_TRACKER
+#if defined(USE_ESP32_BLE_DEVICE)
+bool TuyaBeaconMeshHub::parse_device(const esp32_ble_tracker::ESPBTDevice &device) {
+  if (!this->beacon_key_ready_) return false;
+  const auto &scan = device.get_scan_result();
+  uint16_t total = static_cast<uint16_t>(scan.adv_data_len) + scan.scan_rsp_len;
+  if (total > sizeof(scan.ble_adv)) total = sizeof(scan.ble_adv);
+  uint16_t adv_len = scan.adv_data_len != 0 ? scan.adv_data_len : total;
+  if (adv_len > total) adv_len = total;
+
+  size_t pos = 0;
+  while (pos + 2 <= adv_len) {
+    uint8_t ad_len = scan.ble_adv[pos];
+    if (ad_len == 0) break;
+    if (pos + 1 + ad_len > adv_len) break;
+    uint8_t ad_type = scan.ble_adv[pos + 1];
+    // Complete List of 16-bit Service UUIDs carrying the 26-byte P2 frame.
+    if (ad_type == 0x03 && ad_len == 27) {
+      if (this->handle_report_frame_(scan.ble_adv + pos + 2)) return true;
+    }
+    pos += 1 + ad_len;
+  }
+  return false;
+}
+#endif
+#endif
+
+bool TuyaBeaconMeshHub::handle_report_frame_(const uint8_t frame[26]) {
+  const uint8_t hdr = frame[0];
+  const uint16_t src = read_be16(frame + 1);
+  const uint16_t dst = read_be16(frame + 3);
+  const uint16_t seq = read_be16(frame + 5);
+  const uint8_t sub_cmd = frame[7];
+
+  // P2 device reports are addressed to the phone (0x8000 / 0x8001) and carry
+  // the paired frame type (1) without the pair flag.
+  if (dst != 0x8000 && dst != 0x8001) return false;
+  if ((hdr & 0x80) != 0 || ((hdr >> 3) & 0x0F) != 1) return false;
+  if (sub_cmd != SUB_CMD_REPORT) return false;
+
+  int slot_idx = -1;
+  for (size_t i = 0; i < this->slots_.size(); i++) {
+    if (this->slots_[i].node_id == src) {
+      slot_idx = static_cast<int>(i);
+      break;
+    }
+  }
+  if (slot_idx < 0) return false;
+  auto &slot = this->slots_[slot_idx];
+
+  // Unmask with beacon_key, verify the frame CRC over the unmasked frame, then
+  // decrypt the payload with beacon_key (device reports use beaconKey for both).
+  uint8_t cipher[16];
+  for (int i = 0; i < 16; i++) cipher[i] = static_cast<uint8_t>(frame[9 + i] ^ this->beacon_key_[i]);
+  uint8_t crc_buf[25];
+  crc_buf[0] = static_cast<uint8_t>(hdr & 0xFC);
+  memcpy(crc_buf + 1, frame + 1, 8);
+  memcpy(crc_buf + 9, cipher, 16);
+  if (crc8_smbus(crc_buf, sizeof(crc_buf)) != frame[25]) {
+    ESP_LOGD(TAG, "Report from 0x%04X dropped: frame CRC mismatch", src);
+    return false;
+  }
+
+  uint32_t now = millis();
+  if (slot.report_seq_valid && seq == slot.last_report_seq && (now - slot.last_report_ms) < 5000) {
+    return false;  // duplicate advertisement of the same report
+  }
+
+  uint8_t plain[16];
+  xxtea_decrypt(cipher, this->beacon_key_, plain);
+  if (crc8_smbus(plain, sizeof(plain)) != frame[8]) {
+    ESP_LOGD(TAG, "Report from 0x%04X dropped: payload CRC mismatch", src);
+    return false;
+  }
+
+  StateReport report;
+  bool any = false;
+  size_t pos = 0;
+  while (pos + 2 <= sizeof(plain)) {
+    const uint8_t dp = plain[pos];
+    const uint8_t type_len = plain[pos + 1];
+    const uint8_t dp_type = type_len >> 4;
+    const uint8_t dp_len = type_len & 0x0F;
+    if (dp == 0 && type_len == 0) break;
+    if (pos + 2 + dp_len > sizeof(plain)) break;
+    const uint8_t *val = plain + pos + 2;
+
+    if (dp == slot.power_dp && (dp_type == DP_TYPE_BOOL || dp_type == DP_TYPE_ENUM) && dp_len == 1) {
+      report.has_power = true;
+      report.on = val[0] != 0;
+      any = true;
+    } else if (dp == DP_MODE && dp_type == DP_TYPE_ENUM && dp_len == 1) {
+      report.has_mode = true;
+      report.mode = val[0];
+      any = true;
+    } else if (dp == DP_BRIGHT && dp_type == DP_TYPE_VALUE && dp_len == 4) {
+      report.has_bright = true;
+      report.bright = static_cast<uint16_t>(std::min<uint32_t>(read_be32(val), 1000));
+      any = true;
+    } else if (dp == DP_TEMP && dp_type == DP_TYPE_VALUE && dp_len == 4) {
+      report.has_temp = true;
+      report.temp = static_cast<uint16_t>(std::min<uint32_t>(read_be32(val), 1000));
+      any = true;
+    } else if (dp == DP_COLOUR && dp_type == DP_TYPE_RAW) {
+      if (dp_len == 4) {
+        report.has_colour = true;
+        report.hue = static_cast<uint16_t>(read_be16(val) % 360);
+        report.sat = static_cast<uint16_t>(std::min<uint16_t>(static_cast<uint16_t>(val[2]) * 10, 1000));
+        report.val = static_cast<uint16_t>(std::min<uint16_t>(static_cast<uint16_t>(val[3]) * 10, 1000));
+        any = true;
+      } else if (dp_len == 6) {
+        report.has_colour = true;
+        report.hue = static_cast<uint16_t>(read_be16(val) % 360);
+        report.sat = std::min<uint16_t>(read_be16(val + 2), 1000);
+        report.val = std::min<uint16_t>(read_be16(val + 4), 1000);
+        any = true;
+      }
+    }
+    pos += 2 + dp_len;
+  }
+
+  if (!any) {
+    ESP_LOGD(TAG, "Report from 0x%04X seq=0x%04X had no known data points", src, seq);
+    return false;
+  }
+
+  slot.report_seq_valid = true;
+  slot.last_report_seq = seq;
+  slot.last_report_ms = now;
+
+  ESP_LOGI(TAG, "State report from 0x%04X seq=0x%04X", src, seq);
+  if (report.has_power) ESP_LOGI(TAG, "  power=%s", report.on ? "ON" : "OFF");
+  if (report.has_mode) ESP_LOGI(TAG, "  mode=%s", report.mode == 1 ? "colour" : "white");
+  if (report.has_bright) ESP_LOGI(TAG, "  bright=%u", report.bright);
+  if (report.has_temp) ESP_LOGI(TAG, "  temp=%u", report.temp);
+  if (report.has_colour) ESP_LOGI(TAG, "  colour hue=%u sat=%u val=%u", report.hue, report.sat, report.val);
+
+  this->apply_report_to_slot_(slot_idx, report);
+  return true;
+}
+
+void TuyaBeaconMeshHub::apply_report_to_slot_(int slot_idx, const StateReport &report) {
+  if (slot_idx < 0 || static_cast<size_t>(slot_idx) >= this->slots_.size()) return;
+  auto &slot = this->slots_[slot_idx];
+  if (slot.light != nullptr) {
+    slot.light->apply_report(report);
+  }
+
+#ifdef USE_ESP_IDF
+  portENTER_CRITICAL(&this->state_mux_);
+#endif
+  auto &last = slot.last_state;
+  if (report.has_power) {
+    last.valid = true;
+    last.on = report.on;
+  }
+  if (report.has_mode) {
+    last.valid = true;
+    last.color_mode = report.mode == 1;
+  }
+  if (report.has_bright) {
+    last.valid = true;
+    last.bright = std::clamp<uint16_t>(report.bright, 10, 1000);
+  }
+  if (report.has_temp) {
+    last.valid = true;
+    last.temp = std::clamp<uint16_t>(report.temp, 0, 1000);
+  }
+  if (report.has_colour) {
+    last.valid = true;
+    bool color = report.has_mode ? (report.mode == 1) : (report.sat > 0);
+    last.color_mode = color;
+    last.hue = report.hue % 360;
+    last.sat = std::clamp<uint16_t>(report.sat, 0, 1000);
+    last.val = std::clamp<uint16_t>(report.val, 0, 1000);
+    if (!report.has_bright) {
+      last.bright = static_cast<uint16_t>(
+          std::clamp<long>(lroundf(10.0f + (static_cast<float>(last.val) / 1000.0f) * 990.0f), 10, 1000));
+    }
+  }
+#ifdef USE_ESP_IDF
+  portEXIT_CRITICAL(&this->state_mux_);
 #endif
 }
 

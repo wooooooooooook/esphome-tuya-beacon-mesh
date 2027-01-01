@@ -1,0 +1,77 @@
+external_components:
+  - source: github://wooooooooooook/esphome-tuya-beacon-mesh@main
+    components: [tuya_beacon_mesh]
+
+esphome:
+  name: tuya-beacon-bridge
+  friendly_name: Tuya Beacon Bridge
+  devices:
+    - id: recessed_p2
+      name: "P2 Recessed Light"
+      relation: via
+
+esp32:
+  board: esp32-s3-devkitc-1
+  framework:
+    type: esp-idf
+
+logger:
+
+api:
+  encryption:
+    key: !secret api_encryption_key
+
+ota:
+  - platform: esphome
+
+wifi:
+  ssid: !secret wifi_ssid
+  password: !secret wifi_password
+
+bluetooth_proxy:
+esp32_ble_tracker:
+  id: ble_tracker
+
+tuya_beacon_mesh:
+  id: tuya_mesh
+  beacon_key: !secret tuya_beacon_key
+  ble_tracker_id: ble_tracker
+  source_address: 0x8001
+  initial_sequence: 0x0210
+  tx_power: 20
+  frame_hold_ms: 800
+  debounce_ms: 150
+
+light:
+  - platform: tuya_beacon_mesh
+    tuya_beacon_mesh_id: tuya_mesh
+    name: "Recessed Light"
+    device_id: recessed_p2
+    node_id: 0x0005
+    local_key: !secret recessed_local_key
+    # Example: P2 recessed light with power on DP 108, 6-byte HSV colour
+    # (H/S/V 2 bytes big-endian, S/V 0..1000) and white as saturation 0.
+    power_dp: 108
+    color_format: 6byte_hsv
+    white_as_color: true
+    request_ack: true
+    cold_white_color_temperature: 6500 K
+    warm_white_color_temperature: 2000 K
+    default_transition_length: 0s
+    restore_mode: RESTORE_DEFAULT_OFF
+
+button:
+  - platform: tuya_beacon_mesh
+    tuya_beacon_mesh_id: tuya_mesh
+    name: "Ping Bulb"
+    device_id: recessed_p2
+    node_id: 0x0005
+    local_key: !secret recessed_local_key
+    entity_category: diagnostic
+
+sensor:
+  - platform: tuya_beacon_mesh
+    tuya_beacon_mesh_id: tuya_mesh
+    name: "Next Seq"
+    device_id: recessed_p2
+    entity_category: diagnostic
