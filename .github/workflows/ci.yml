@@ -53,13 +53,17 @@ jobs:
           external_components:
             - source:
                 type: local
-                path: ./components
+                path: ${{ github.workspace }}/components
               components: [tuya_beacon_mesh]
           esphome:
             name: ci-tuya-beacon-test
             devices:
               - id: bulb1
                 name: "Test Bulb"
+                relation: via
+              - id: bulb2
+                name: "Recessed Bulb"
+                relation: via
           esp32:
             variant: ESP32S3
             framework:
@@ -86,6 +90,16 @@ jobs:
               device_id: bulb1
               node_id: 0x0004
               local_key: "0123456789abcdef"
+            - platform: tuya_beacon_mesh
+              tuya_beacon_mesh_id: tuya_mesh
+              name: "Recessed Light"
+              device_id: bulb2
+              node_id: 0x0005
+              local_key: "0123456789abcdef"
+              power_dp: 108
+              color_format: 6byte_hsv
+              white_as_color: true
+              request_ack: true
           button:
             - platform: tuya_beacon_mesh
               tuya_beacon_mesh_id: tuya_mesh
