@@ -104,3 +104,11 @@ async def to_code(config):
         tracker = await cg.get_variable(config[CONF_BLE_TRACKER_ID])
         cg.add(var.set_ble_tracker(tracker))
         cg.add_define("USE_TUYA_BEACON_BLE_TRACKER")
+        # Reserve a parsed-advertisement listener slot on the shared tracker so
+        # the hub can receive P2 state reports. Newer ESPHome versions size the
+        # tracker's listener list at codegen time and otherwise compile
+        # register_listener() out entirely.
+        if hasattr(esp32_ble_tracker, "register_ble_features") and hasattr(esp32_ble_tracker, "BLEFeatures"):
+            esp32_ble_tracker.register_ble_features({esp32_ble_tracker.BLEFeatures.ESP_BT_DEVICE})
+        if hasattr(cg, "slot_counter"):
+            cg.slot_counter("ESPHOME_ESP32_BLE_TRACKER_LISTENER_COUNT")()

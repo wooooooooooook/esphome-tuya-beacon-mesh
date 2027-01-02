@@ -9,6 +9,8 @@ An ESPHome external component for locally controlling Bluetooth-only **Tuya Beac
 - **Full Tuya Beacon Mesh P2 protocol**: XXTEA (big-endian) + `beaconKey` XOR mask + CRC-8/SMBUS over 31-byte legacy BLE advertisements (`02 01 01 1B 03 <26B frame>`).
 - **Multi-bulb support**: One `tuya_beacon_mesh` hub controls multiple bulbs (each with its own `node_id`, `local_key`, and optional ESPHome sub-device `device_id`).
 - **Full RGBCCT Light entity**: Power (`DP 1`), mode (`DP 2`), white brightness (`DP 3`, 10–1000), color temperature (`DP 4`, 2700K–6500K), and RGB/HSV color (`DP 11`).
+- **Per-light DP / colour format options** (backward compatible defaults): `power_dp` (default `1`, e.g. `108`), `color_format` (`4byte` default, or `6byte_hsv` with hue/saturation/value as 2-byte big-endian fields, S/V `0..1000`), and `white_as_color` (send white as a colour command with saturation `0`).
+- **Opt-in state feedback** (`request_ack: true`): sends DP set with sub-command `06` (ack requested) instead of `05`; incoming P2 device reports to `0x8000`/`0x8001` with sub-command `07` are unmasked and decrypted with `beacon_key` and applied to the Home Assistant light state. Reports from the Tuya app or gateway are followed too.
 - **Dedicated source address (`0x8001`)**: Separated from the phone app so sequence numbers do not collide, persisted across reboots in flash.
 - **`bluetooth_proxy` friendly**: Automatically pauses `esp32_ble_tracker` scanning while advertising, switches to a standard BLE Resolvable Private Address (`local_privacy`), transmits at up to `+20 dBm` (ESP32-S3/C3/C6) or `+9 dBm` (ESP32), and resumes scanning cleanly.
 - **Responsive slider handling**: Latest-wins coalescing with configurable debounce (`150 ms` default) and early hold preemption (`300 ms`) prevents backlog when dragging RGB/brightness/color-temperature sliders.
@@ -16,7 +18,8 @@ An ESPHome external component for locally controlling Bluetooth-only **Tuya Beac
 ## Requirements
 
 - ESP32 / ESP32-S3 / ESP32-C3 / ESP32-C6 with **ESP-IDF** framework (`framework: type: esp-idf`).
-- ESPHome 2025.7+ (for `esphome: devices:` sub-device support; tested on ESPHome `2026.9.1`).
+- ESPHome 2025.7+ (for `esphome: devices:` sub-device support; CI runs on ESPHome 2026.12.x).
+- Optional state feedback requires `esp32_ble_tracker` and `ble_tracker_id` on the hub so incoming BLE advertisements can be received.
 - Your bulb's **`node_id`** (2-byte hex), **`local_key`** (16 ASCII chars or 32 hex chars), and home **`beacon_key`** (32 hex chars).
 
 ## Installation & Configuration
@@ -33,6 +36,7 @@ esphome:
   devices:
     - id: tuya_rgbcct_8002
       name: "Tuya RGBCCT 8002"
+      relation: via
 
 esp32:
   variant: ESP32S3
@@ -60,6 +64,10 @@ light:
     device_id: tuya_rgbcct_8002
     node_id: 0x0004
     local_key: !secret tuya_rgbcct_local_key
+    power_dp: 1                     # optional, default 1 (e.g. 108 on some P2 recessed lights)
+    color_format: 4byte             # optional, default 4byte; or 6byte_hsv (H/S/V, S and V 0..1000)
+    white_as_color: false           # optional, default false; true sends white as saturation 0 colour
+    request_ack: false              # optional, default false; true sends sub-command 06 instead of 05
     cold_white_color_temperature: 6500 K
     warm_white_color_temperature: 2700 K
     default_transition_length: 0s
@@ -177,6 +185,32 @@ Copy `beacon_key` and `local_key` into your `secrets.yaml`, and set `node_id` an
 >
 > **Tip (Multiple Bulbs):** Every bulb in the same Tuya home shares the same `beacon_key`. For additional bulbs, you only need each bulb's `local_key` and `node_id` (bytes `8..9` of a captured frame addressed to that bulb).
 
+## State Feedback (Opt-in)
+
+To let Home Assistant follow the bulb's state reported over BLE:
+
+1. Configure `esp32_ble_tracker` (and optionally `bluetooth_proxy`) and pass its ID to the hub as `ble_tracker_id: ble_tracker`. Without a tracker the hub cannot receive reports.
+2. Set `request_ack: true` on the light. Commands then use sub-command `06` (ack wanted) instead of `05` (no ack).
+3. Listen for reports: P2 devices send reports to `0x8000` / `0x8001` with sub-command `07`. This component unmasks with `beacon_key`, verifies the frame CRC-8, decrypts the 16-byte payload with `beacon_key` (reports use the home key for both XXTEA and the XOR mask), and checks the payload CRC-8. Decoded DPs (`power_dp`, mode `DP 2`, brightness `DP 3`, colour temperature `DP 4`, colour `DP 11` in 4-byte or 6-byte HSV) update the light state without echoing a command back to the bulb.
+4. Reports caused by the Tuya app or gateway are accepted as well, so HA follows external changes. A report that arrives while the ESP32 is still advertising a command may be missed; the bulb usually repeats its report advertisement.
+
+Example for P2 recessed lights (power on DP 108, 6-byte HSV colour, white as saturation 0):
+
+```yaml
+light:
+  - platform: tuya_beacon_mesh
+    tuya_beacon_mesh_id: tuya_mesh
+    name: "Recessed Light"
+    node_id: 0x0005
+    local_key: !secret recessed_local_key
+    power_dp: 108
+    color_format: 6byte_hsv
+    white_as_color: true
+    request_ack: true
+```
+
+See [examples/rgbcct_subdevice.yaml](examples/rgbcct_subdevice.yaml) and [examples/recessed_state_feedback.yaml](examples/recessed_state_feedback.yaml).
+
 ## Troubleshooting & Known Limitations
 
 ### Bulb does not respond at all
@@ -186,9 +220,9 @@ Copy `beacon_key` and `local_key` into your `secrets.yaml`, and set `node_id` an
 4. **Verify ESP-IDF framework:** This component uses ESP-IDF Bluedroid APIs (`esp_ble_gap_config_local_privacy`, `esp_ble_gap_config_adv_data_raw`) and requires `framework: type: esp-idf`.
 
 ### Known Limitations
-- **One-way control (no state feedback):** Commands are broadcast over BLE advertisements without GATT connections. If the bulb is toggled via the wall switch or Tuya phone app, Home Assistant will not automatically reflect that external state change.
-- **Brief scan pause during transmission:** When sharing an ESP32 with `bluetooth_proxy`, BLE scanning is paused for ~1 second per command burst and automatically resumed immediately afterward.
-- **DP map variations:** Tested on Tuya RGBCCT 8002 (`DP 1` power, `DP 2` mode, `DP 3` brightness 10–1000, `DP 4` color temp 0–1000, `DP 11` HSV color). Other P2 models may use different DP IDs.
+- **State feedback is opt-in and model dependent:** by default commands are sent with sub-command `05` (no ack) and are one-way. With `request_ack: true` the hub sends `06` (ack requested). P2 lights that support reports answer with a `07` report to `0x8000`/`0x8001`, encrypted and masked with `beacon_key`, which updates the HA light state. Bulbs that never report remain one-way. Changes made at a wall switch may still not produce a report.
+- **Brief scan pause during transmission:** When sharing an ESP32 with `bluetooth_proxy`, BLE scanning is paused for ~1 second per command burst and automatically resumed immediately afterward. A report sent while the hub is still advertising may be missed until the bulb re-advertises it.
+- **DP map variations:** Tested on Tuya RGBCCT 8002 (`DP 1` power, `DP 2` mode, `DP 3` brightness 10–1000, `DP 4` color temp 0–1000, `DP 11` HSV color). Other P2 models may use different DP IDs — use `power_dp`, and for 6-byte colour (`DP 11`, hue/saturation/value 2 bytes each, S/V `0..1000`) use `color_format: 6byte_hsv` and `white_as_color: true` when white is reported as saturation `0`.
 
 ## Credits & Protocol References
 

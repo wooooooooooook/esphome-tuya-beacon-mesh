@@ -9,6 +9,8 @@ ESP32에서 **Tuya 클라우드, 스마트폰, Tuya 블루투스 게이트웨이
 - **Tuya Beacon Mesh P2 전체 프로토콜 구현**: XXTEA(빅엔디안) + `beaconKey` XOR 마스크 + CRC-8/SMBUS를 31바이트 레거시 BLE 광고(`02 01 01 1B 03 <26B 프레임>`)로 송출합니다.
 - **멀티 전구 지원**: 하나의 `tuya_beacon_mesh` 허브로 여러 대의 전구(각각의 `node_id`, `local_key`, 선택적 ESPHome 서브디바이스 `device_id`)를 제어할 수 있습니다.
 - **완전한 RGBCCT `light` 엔티티**: 전원(`DP 1`), 모드(`DP 2`), 백색 밝기(`DP 3`, 10–1000), 색온도(`DP 4`, 2700K–6500K), RGB/HSV 색상(`DP 11`)을 지원합니다.
+- **전구별 DP / 색상 형식 옵션** (기존 기본값과 100% 호환): `power_dp`(기본 `1`, 예: `108`), `color_format`(기본 `4byte`, 또는 H·S·V를 2바이트 빅엔디안으로 보내는 `6byte_hsv`, S·V `0..1000`), `white_as_color`(화이트를 saturation `0` 색상 명령으로 전송).
+- **옵트인 상태 피드백** (`request_ack: true`): DP 설정을 하위 명령 `05` 대신 `06`(ack 요청)으로 전송합니다. `0x8000`/`0x8001`로 오는 하위 명령 `07` P2 기기 리포트를 `beacon_key`로 언마스크·복호화해 Home Assistant 조명 상태에 반영합니다. Tuya 앱이나 게이트웨이가 만든 변경도 따라갑니다.
 - **전용 소스 주소 (`0x8001`)**: 폰 앱과 소스 주소를 분리해 시퀀스 번호 충돌을 방지하며, 시퀀스 카운터는 플래시(NVS)에 자동 영속 저장됩니다.
 - **`bluetooth_proxy` 완벽 공존**: 송출 시 `esp32_ble_tracker` 스캔을 잠시 일시정지하고 표준 BLE RPA(`local_privacy`)로 최대 `+20 dBm`(ESP32-S3/C3/C6) 또는 `+9 dBm`(구형 ESP32) 출력으로 브로드캐스트한 뒤 스캔을 자동 복귀합니다.
 - **빠른 슬라이더 반응속도**: Latest-Wins 병합 + 디바운스(기본 `150 ms`) + 새 명령 도착 시 조기 전환(`300 ms`)으로 컬러휠·밝기·색온도 드래그 시 명령 밀림을 방지합니다.
@@ -16,7 +18,8 @@ ESP32에서 **Tuya 클라우드, 스마트폰, Tuya 블루투스 게이트웨이
 ## 요구 사항
 
 - **ESP-IDF** 프레임워크를 사용하는 ESP32 / ESP32-S3 / ESP32-C3 / ESP32-C6 (`framework: type: esp-idf` 필수)
-- ESPHome `2025.7+` (`esphome: devices:` 서브디바이스 지원, `2026.9.1`에서 검증 완료)
+- ESPHome `2025.7+` (`esphome: devices:` 서브디바이스 지원; CI는 ESPHome 2026.12.x에서 실행)
+- 선택적 상태 피드백을 쓰려면 `esp32_ble_tracker`와 허브의 `ble_tracker_id`가 필요합니다(수신 BLE 광고 처리).
 - 전구의 **`node_id`** (2바이트 hex), **`local_key`** (16자 ASCII 또는 32자 hex), 홈 **`beacon_key`** (32자 hex)
 
 ## 설치 및 설정
@@ -33,6 +36,7 @@ esphome:
   devices:
     - id: tuya_rgbcct_8002
       name: "Tuya RGBCCT 8002"
+      relation: via
 
 esp32:
   variant: ESP32S3
@@ -60,6 +64,10 @@ light:
     device_id: tuya_rgbcct_8002
     node_id: 0x0004
     local_key: !secret tuya_rgbcct_local_key
+    power_dp: 1                     # 선택사항, 기본값 1 (일부 P2 매입등은 108)
+    color_format: 4byte             # 선택사항, 기본값 4byte 또는 6byte_hsv (H/S/V, S·V 0..1000)
+    white_as_color: false           # 선택사항, 기본값 false; true면 화이트를 saturation 0 색상으로 전송
+    request_ack: false              # 선택사항, 기본값 false; true면 하위 명령 06 전송
     cold_white_color_temperature: 6500 K
     warm_white_color_temperature: 2700 K
     default_transition_length: 0s
@@ -177,6 +185,32 @@ OK! Verified ON and OFF frames match.
 >
 > **팁 (전구 여러 대 추가):** 같은 Tuya 홈 안의 모든 전구는 동일한 `beacon_key`를 공유합니다. 전구를 추가할 때는 새 전구의 `local_key`와 `node_id`(캡처 프레임의 8~9번째 바이트)만 추가로 지정하면 됩니다.
 
+## 상태 피드백 (옵트인)
+
+전구가 BLE로 보고하는 상태를 Home Assistant가 따라가게 하려면:
+
+1. `esp32_ble_tracker`(선택적으로 `bluetooth_proxy`)를 설정하고 허브에 `ble_tracker_id: ble_tracker`를 넘깁니다. 트래커가 없으면 리포트를 받을 수 없습니다.
+2. 조명에 `request_ack: true`를 설정합니다. 명령은 `05`(무응답) 대신 `06`(ack 요청)으로 나갑니다.
+3. 리포트 수신: P2 기기는 `0x8000` / `0x8001` 대상 하위 명령 `07` 리포트를 보냅니다. 이 컴포넌트는 `beacon_key`로 언마스크한 뒤 프레임 CRC-8을 검증하고, `beacon_key`로 16바이트 페이로드를 복호화(리포트는 XXTEA 키와 XOR 마스크 모두 홈 키 사용)한 뒤 페이로드 CRC-8을 확인합니다. 해석된 DP(`power_dp`, 모드 `DP 2`, 밝기 `DP 3`, 색온도 `DP 4`, 4바이트 또는 6바이트 HSV 색상 `DP 11`)는 전구로 명령을 되쏘지 않고 조명 상태에 반영됩니다.
+4. Tuya 앱이나 게이트웨이 때문에 생긴 리포트도 받아들이므로 외부 변경을 따라갑니다. ESP32가 아직 명령을 송출 중일 때 도착한 리포트는 놓칠 수 있으며, 전구는 보통 리포트 광고를 여러 번 반복합니다.
+
+P2 매입등(전원 DP 108, 6바이트 HSV 색상, 화이트 = saturation 0) 예:
+
+```yaml
+light:
+  - platform: tuya_beacon_mesh
+    tuya_beacon_mesh_id: tuya_mesh
+    name: "Recessed Light"
+    node_id: 0x0005
+    local_key: !secret recessed_local_key
+    power_dp: 108
+    color_format: 6byte_hsv
+    white_as_color: true
+    request_ack: true
+```
+
+예제는 [examples/rgbcct_subdevice.yaml](examples/rgbcct_subdevice.yaml)와 [examples/recessed_state_feedback.yaml](examples/recessed_state_feedback.yaml)를 참고하세요.
+
 ## 트러블슈팅 및 알려진 제한사항
 
 ### 전구가 전혀 반응하지 않을 때
@@ -186,9 +220,9 @@ OK! Verified ON and OFF frames match.
 4. **ESP-IDF 프레임워크 확인:** 이 컴포넌트는 ESP-IDF Bluedroid API를 사용하므로 반드시 `framework: type: esp-idf`여야 합니다.
 
 ### 알려진 제한사항
-- **단방향 제어 (상태 피드백 없음):** GATT 연결 없이 BLE 광고로만 명령을 보냅니다. 벽 스위치나 Tuya 폰 앱으로 전구를 조작하면 Home Assistant 상태에 자동 반영되지 않습니다.
-- **송출 중 짧은 스캔 일시정지:** `bluetooth_proxy`와 함께 사용할 경우 명령 1회당 약 1초간 BLE 스캔이 일시정지된 뒤 즉시 복귀합니다.
-- **DP 맵 차이:** Tuya RGBCCT 8002(`DP 1` 전원, `DP 2` 모드, `DP 3` 밝기 10–1000, `DP 4` 색온도 0–1000, `DP 11` HSV 색상) 기준으로 검증되었습니다. 일부 모델은 DP 번호가 다를 수 있습니다.
+- **상태 피드백은 옵트인이며 모델에 따라 다름:** 기본값은 하위 명령 `05`(ack 없음)로 단방향 제어입니다. `request_ack: true`면 `06`(ack 요청)을 보냅니다. 리포트를 지원하는 P2 전구는 `0x8000`/`0x8001`로 하위 명령 `07` 리포트를 보내고, `beacon_key`로 암호화·마스킹된 이 리포트가 HA 조명 상태를 갱신합니다. 리포트를 보내지 않는 전구는 단방향으로 남습니다. 벽 스위치 변경은 여전히 리포트가 없을 수 있습니다.
+- **송출 중 짧은 스캔 일시정지:** `bluetooth_proxy`와 함께 사용할 경우 명령 1회당 약 1초간 BLE 스캔이 일시정지된 뒤 즉시 복귀합니다. 허브가 아직 광고 중일 때 전구가 보낸 리포트는 놓칠 수 있으며, 전구가 다시 광고하면 받습니다.
+- **DP 맵 차이:** Tuya RGBCCT 8002(`DP 1` 전원, `DP 2` 모드, `DP 3` 밝기 10–1000, `DP 4` 색온도 0–1000, `DP 11` HSV 색상) 기준으로 검증되었습니다. 다른 P2 모델은 DP 번호가 다를 수 있으므로 `power_dp`를 사용하고, 6바이트 색상(`DP 11`, H·S·V 각 2바이트, S·V `0..1000`)과 화이트를 saturation `0`으로 보고하면 `color_format: 6byte_hsv`, `white_as_color: true`를 사용하세요.
 
 ## 참고 및 크레딧
 
